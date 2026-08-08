@@ -1,0 +1,258 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#111">
+<title>Odd Grid Solver v4</title>
+<style>
+*{box-sizing:border-box}
+html,body{margin:0;background:#111;color:#fff;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}
+header{padding:11px;text-align:center;background:#c9f1f2;color:#159fa1;font-size:21px;font-weight:800}
+#view{position:relative;width:100%;height:calc(100vh - 175px);min-height:420px;overflow:hidden;background:#111}
+video{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;transform:scaleX(-1)}
+canvas{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}
+#guide{
+ position:absolute;width:72vw;height:72vw;max-width:430px;max-height:430px;
+ left:50%;top:50%;transform:translate(-50%,-53%);
+ border:3px solid rgba(255,255,255,.9);border-radius:12px;
+ box-shadow:0 0 0 9999px rgba(0,0,0,.42);pointer-events:none
+}
+#guide span{position:absolute;top:-31px;left:0;background:rgba(0,0,0,.78);padding:5px 8px;border-radius:7px;font-size:12px;white-space:nowrap}
+#panel{position:fixed;left:0;right:0;bottom:0;background:rgba(0,0,0,.94);padding:8px 10px calc(8px + env(safe-area-inset-bottom));text-align:center}
+button{border:0;border-radius:11px;background:#2bb9ba;color:#fff;padding:9px 14px;font-size:15px;font-weight:800;margin:2px}
+button.secondary{background:#555}
+#status{margin-top:5px;font-size:17px;font-weight:800}
+#sub{font-size:11px;color:#aaa;margin-top:2px}
+#meter{font-size:11px;color:#ddd;margin-top:3px}
+</style>
+</head>
+<body>
+<header>Odd Grid Solver v4</header>
+<div id="view">
+  <video id="video" autoplay playsinline muted></video>
+  <div id="guide"><span>게임폰 화면 전체를 이 사각형 안에 맞춰 주세요</span></div>
+  <canvas id="overlay"></canvas>
+</div>
+<div id="panel">
+  <button id="start">카메라 시작</button>
+  <button id="lock" class="secondary" style="display:none">위치 고정</button>
+  <button id="reset" class="secondary" style="display:none">해제</button>
+  <div id="status">게임 화면을 사각 가이드 안에 맞춰 주세요.</div>
+  <div id="sub">가능하면 정면 · 화면 밝기 고정 · 반사광 최소화</div>
+  <div id="meter"></div>
+</div>
+
+<script>
+const video=document.getElementById('video'), overlay=document.getElementById('overlay');
+const octx=overlay.getContext('2d');
+const work=document.createElement('canvas'), ctx=work.getContext('2d',{willReadFrequently:true});
+const status=document.getElementById('status'), meter=document.getElementById('meter');
+const lockBtn=document.getElementById('lock'), resetBtn=document.getElementById('reset');
+
+let running=false, locked=false, lockedRect=null, last=null, raf=0;
+
+// ---------- color math ----------
+// We compare in three representations:
+// 1) normalized RGB (removes much of global exposure change)
+// 2) HSV hue/saturation
+// 3) OKLab chroma
+// Combining them is more robust than RGB or OKLab alone for very small differences.
+
+function srgb(v){v/=255;return v<=.04045?v/12.92:Math.pow((v+.055)/1.055,2.4)}
+function okLab(r,g,b){
+ r=srgb(r);g=srgb(g);b=srgb(b);
+ let l=.4122214708*r+.5363325363*g+.0514459929*b;
+ let m=.2119034982*r+.6806999253*g+.1073969566*b;
+ let s=.0883024619*r+.2817188376*g+.6299787005*b;
+ l=Math.cbrt(l);m=Math.cbrt(m);s=Math.cbrt(s);
+ return [.2104542553*l+.793617785*m-.0040720468*s,
+ 1.9779984951*l-2.4285922053*m+.4505937092*s,
+ .0259040371*l+.7827717662*m-.808675766*s]
+}
+function normRGB(r,g,b){
+ const s=r+g+b+1e-9; return [r/s,g/s,b/s];
+}
+function hsv(r,g,b){
+ r/=255;g/=255;b/=255;
+ const mx=Math.max(r,g,b),mn=Math.min(r,g,b),d=mx-mn;
+ let h=0;
+ if(d){if(mx===r)h=((g-b)/d)%6;else if(mx===g)h=(b-r)/d+2;else h=(r-g)/d+4;h*=60;if(h<0)h+=360}
+ return [h,d/(mx+1e-9),mx];
+}
+function hueDist(a,b){
+ let d=Math.abs(a-b);return Math.min(d,360-d)/180;
+}
+function median(a){a=a.slice().sort((x,y)=>x-y);return a[Math.floor(a.length/2)]}
+function mean(a){return a.reduce((x,y)=>x+y,0)/a.length}
+
+// ---------- grid localization ----------
+// The game is assumed to be colored square tiles on a light/white background.
+// We detect the colored square itself rather than guessing its position.
+function findGrid(data,W,H){
+ const gx=Math.floor(W*.12), gy=Math.floor(H*.08), gw=Math.floor(W*.76), gh=Math.floor(H*.82);
+ const pts=[];
+ for(let y=gy;y<gy+gh;y+=2) for(let x=gx;x<gx+gw;x+=2){
+  const i=(y*W+x)*4,r=data[i],g=data[i+1],b=data[i+2];
+  const mx=Math.max(r,g,b),mn=Math.min(r,g,b);
+  const chroma=mx-mn;
+  // Keep bright pastel/colored pixels. White background has very low chroma.
+  if(mx>70 && mx<252 && chroma>12 && r+g+b>220) pts.push([x,y]);
+ }
+ if(pts.length<200)return null;
+ let minx=W,maxx=0,miny=H,maxy=0;
+ for(const [x,y] of pts){minx=Math.min(minx,x);maxx=Math.max(maxx,x);miny=Math.min(miny,y);maxy=Math.max(maxy,y)}
+ const w=maxx-minx,h=maxy-miny,ratio=w/h;
+ if(w<70||h<70||ratio<.82||ratio>1.22)return null;
+ const size=(w+h)/2;
+ // Expand slightly to include the actual outer tile boundary.
+ const cx=(minx+maxx)/2,cy=(miny+maxy)/2;
+ const s=size*1.02;
+ return {left:cx-s/2,top:cy-s/2,size:s};
+}
+
+// ---------- per-cell sampling ----------
+function sampleCell(data,W,H,x0,y0,x1,y1){
+ // Use several interior patches and median them. This rejects grid borders,
+ // text, glare and isolated camera noise.
+ const mx=(x1-x0)*.27,my=(y1-y0)*.27;
+ x0+=mx;x1-=mx;y0+=my;y1-=my;
+ const R=[],G=[],B=[];
+ const step=Math.max(2,Math.floor(Math.min(x1-x0,y1-y0)/20));
+ for(let y=Math.floor(y0);y<y1;y+=step) for(let x=Math.floor(x0);x<x1;x+=step){
+  const i=(y*W+x)*4;
+  R.push(data[i]);G.push(data[i+1]);B.push(data[i+2]);
+ }
+ const r=median(R),g=median(G),b=median(B);
+ const ok=okLab(r,g,b), nr=normRGB(r,g,b), hv=hsv(r,g,b);
+ return {r,g,b,ok,nr,h:hv[0],s:hv[1],v:hv[2]};
+}
+
+function featureDistance(a,b){
+ // Normalized RGB is weighted strongly: illumination changes scale RGB
+ // together, but a color tint changes their ratios.
+ const dn=Math.hypot(a.nr[0]-b.nr[0],a.nr[1]-b.nr[1],a.nr[2]-b.nr[2]);
+ const dh=hueDist(a.h,b.h);
+ const ds=Math.abs(a.s-b.s);
+ const doLab=Math.hypot(a.ok[1]-b.ok[1],a.ok[2]-b.ok[2]);
+ const dv=Math.abs(a.v-b.v);
+ // Value is deliberately weak because exposure/brightness should not
+ // make a correct cell look like the odd cell.
+ return dn*5.0 + dh*1.5 + ds*1.3 + doLab*2.5 + dv*.15;
+}
+
+function analyze(rect,data,W,H){
+ // Test grid sizes. For each size, the correct one should produce a
+ // very tight cluster of N^2-1 cells plus one clear outlier.
+ let candidates=[];
+ for(let n=2;n<=12;n++){
+  const cell=rect.size/n;
+  if(cell<11)continue;
+  const vals=[];
+  for(let row=0;row<n;row++)for(let col=0;col<n;col++){
+   vals.push(sampleCell(data,W,H,
+    rect.left+rect.size*col/n,rect.top+rect.size*row/n,
+    rect.left+rect.size*(col+1)/n,rect.top+rect.size*(row+1)/n));
+  }
+  // Median reference, intentionally including the odd tile: with one
+  // outlier, the median remains representative of the normal color.
+  const ref={
+   nr:[median(vals.map(v=>v.nr[0])),median(vals.map(v=>v.nr[1])),median(vals.map(v=>v.nr[2]))],
+   h:median(vals.map(v=>v.h)),s:median(vals.map(v=>v.s)),v:median(vals.map(v=>v.v)),
+   ok:[median(vals.map(v=>v.ok[0])),median(vals.map(v=>v.ok[1])),median(vals.map(v=>v.ok[2]))]
+  };
+  const scores=vals.map(v=>featureDistance(v,ref));
+  const sorted=scores.slice().sort((a,b)=>b-a);
+  const top=sorted[0],second=sorted[1]||0;
+  const idx=scores.indexOf(top);
+  // Penalize grid sizes where normal cells are not consistent.
+  const normal=scores.filter((_,i)=>i!==idx);
+  const normalMean=mean(normal), normalMed=median(normal);
+  const separation=top/(normalMed+0.00001);
+  // Strong preference for "one outlier + tight normals".
+  const quality=separation - normalMean*1.8;
+  candidates.push({n,vals,scores,idx,top,second,separation,normalMean,quality});
+ }
+ candidates.sort((a,b)=>b.quality-a.quality);
+ return candidates[0]||null;
+}
+
+function draw(rect,a){
+ const rr=overlay.getBoundingClientRect();
+ overlay.width=Math.round(rr.width*devicePixelRatio);
+ overlay.height=Math.round(rr.height*devicePixelRatio);
+ octx.setTransform(devicePixelRatio,0,0,devicePixelRatio,0,0);
+ octx.clearRect(0,0,rr.width,rr.height);
+ const sx=rr.width/work.width,sy=rr.height/work.height,n=a.n;
+ // grid lines
+ octx.lineWidth=1;octx.strokeStyle='rgba(255,255,255,.35)';
+ for(let i=1;i<n;i++){
+  let x=(rect.left+rect.size*i/n)*sx,y=(rect.top+rect.size*i/n)*sy;
+  octx.beginPath();octx.moveTo(x,rect.top*sy);octx.lineTo(x,(rect.top+rect.size)*sy);octx.stroke();
+  octx.beginPath();octx.moveTo(rect.left*sx,y);octx.lineTo((rect.left+rect.size)*sx,y);octx.stroke();
+ }
+ const row=Math.floor(a.idx/n),col=a.idx%n;
+ const x=(rect.left+rect.size*col/n)*sx,y=(rect.top+rect.size*row/n)*sy;
+ const cw=rect.size/n*sx,ch=rect.size/n*sy;
+ octx.lineWidth=6;octx.strokeStyle='#ff244f';
+ octx.strokeRect(x+2,y+2,cw-4,ch-4);
+}
+
+function clear(){octx.clearRect(0,0,overlay.width,overlay.height)}
+
+function loop(){
+ if(!running){raf=requestAnimationFrame(loop);return}
+ // Higher processing resolution improves sensitivity to tiny RGB differences.
+ const W=720,H=Math.round(720*video.videoHeight/video.videoWidth);
+ work.width=W;work.height=H;ctx.drawImage(video,0,0,W,H);
+ const data=ctx.getImageData(0,0,W,H).data;
+
+ let rect=lockedRect||findGrid(data,W,H);
+ if(!rect){
+  status.textContent=locked?'고정 영역을 확인하는 중…':'색 격자를 찾는 중…';
+  meter.textContent='';
+  clear();raf=requestAnimationFrame(loop);return;
+ }
+ rect.left=Math.max(0,Math.min(W-20,rect.left));
+ rect.top=Math.max(0,Math.min(H-20,rect.top));
+ rect.size=Math.min(rect.size,W-rect.left,H-rect.top);
+
+ const a=analyze(rect,data,W,H);
+ if(!a){clear();raf=requestAnimationFrame(loop);return}
+ draw(rect,a);
+
+ const confidence=a.separation;
+ meter.textContent=`색 분리도 ${confidence.toFixed(2)} · ${a.n}×${a.n}`;
+ if(confidence>1.35){
+  const row=Math.floor(a.idx/a.n),col=a.idx%a.n;
+  status.textContent=`정답 후보: ${row+1}행 ${col+1}열`;
+ }else{
+  status.textContent=`${a.n}×${a.n} · 색 차이를 분석 중…`;
+ }
+ raf=requestAnimationFrame(loop);
+}
+
+async function start(){
+ try{
+  const stream=await navigator.mediaDevices.getUserMedia({
+   video:{facingMode:{ideal:'environment'},width:{ideal:1920},height:{ideal:1080}},
+   audio:false
+  });
+  video.srcObject=stream;await video.play();running=true;
+  document.getElementById('start').style.display='none';
+  lockBtn.style.display='inline-block';resetBtn.style.display='inline-block';
+  loop();
+ }catch(e){status.textContent='카메라 권한을 허용해 주세요.'}
+}
+
+lockBtn.onclick=()=>{
+ const W=work.width,H=work.height,data=ctx.getImageData(0,0,W,H).data;
+ const r=findGrid(data,W,H);
+ if(r){lockedRect={...r};locked=true;status.textContent='위치 고정 완료 · 색 분석 중…'}
+ else status.textContent='격자를 찾지 못했습니다. 가이드에 맞춰 주세요.';
+};
+resetBtn.onclick=()=>{locked=false;lockedRect=null;status.textContent='격자를 다시 찾는 중…'};
+document.getElementById('start').onclick=start;
+</script>
+</body>
+</html>
